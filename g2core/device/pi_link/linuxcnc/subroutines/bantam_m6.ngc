@@ -1,0 +1,120 @@
+; M6 for the Bantam Pi link config: a manual tool change, then the new tool is measured.
+;
+; bantam-pilink.ini remaps M6 to this file. It stops the spindle, parks at [TOOL_CHANGE] and calls
+; the built-in M6, which pops up hal_manualtoolchange's "Insert tool N". After Continue, and once
+; the door is shut, it lowers the tool onto the touch-off spot [TOOL_SETTER]: fast, back off, slow.
+; The length goes into the tool table (G10 L11), so the program's own G43 Hn uses it, and G43 is
+; left on for the new tool.
+;
+; Lengths are relative to the 1/4 in probe pin: a tool that touches where the pin did reads
+; PIN_LENGTH. Work Z set with any measured tool stays right for every tool measured on the same
+; spot. Every M6 asks and measures, even for the tool already in the spindle.
+;
+; G10 L11 measures in G59.3 coordinates. Its Z offset is taken out below, but changing it between
+; two tools would shift one against the other: leave G59.3 alone.
+
+o<bantam_m6> sub
+
+; The GUI's preview interpreter only needs to know the tool changed
+o100 if [#<_task> EQ 0]
+    M6
+o100    return
+o100 endif
+
+; No T before this M6: let the built-in M6 report it
+o105 if [#<_selected_tool> LT 0]
+    M6
+o105    return
+o105 endif
+
+#<tool>     = #<_selected_tool>
+#<metric>   = #<_metric>
+#<absolute> = #<_absolute>
+#<feed>     = #<_feed>
+
+; The touch-off spot, read before anything moves so a missing one stops here
+o130 if [#<_ini[TOOL_SETTER]SPOT> EQ 2]
+    #<sx>   = #<_ini[TOOL_SETTER]X2>
+    #<sy>   = #<_ini[TOOL_SETTER]Y2>
+    #<zpin> = #<_ini[TOOL_SETTER]Z_PIN2>
+o130 else
+    #<sx>   = #<_ini[TOOL_SETTER]X1>
+    #<sy>   = #<_ini[TOOL_SETTER]Y1>
+    #<zpin> = #<_ini[TOOL_SETTER]Z_PIN1>
+o130 endif
+
+M5
+G21 G90 G49
+G53 G0 Z#<_ini[TOOL_CHANGE]Z>
+G53 G0 X#<_ini[TOOL_CHANGE]X> Y#<_ini[TOOL_CHANGE]Y>
+M6
+
+; T0 unloads: nothing to measure
+o110 if [#<tool> GT 0]
+
+    ; Measure with the door shut (pilink.door-open is motion.digital-in-00)
+    M66 P0 L0
+    o120 if [#5399 GT 0]
+        (MSG, Close the door to measure the new tool)
+        o121 do
+            M66 P0 L4 Q60
+        o121 while [#5399 LT 0]
+    o120 endif
+
+    ; Down fast to ABOVE_PIN over where the pin touched, search to BELOW_PIN under it,
+    ; both kept inside Z's soft limits
+    #<zstart> = [#<zpin> + #<_ini[TOOL_SETTER]ABOVE_PIN>]
+    o140 if [#<zstart> GT #<_ini[AXIS_Z]MAX_LIMIT>]
+        #<zstart> = #<_ini[AXIS_Z]MAX_LIMIT>
+    o140 endif
+    #<zlow> = [#<zpin> - #<_ini[TOOL_SETTER]BELOW_PIN>]
+    o150 if [#<zlow> LT [#<_ini[AXIS_Z]MIN_LIMIT> + 0.5]]
+        #<zlow> = [#<_ini[AXIS_Z]MIN_LIMIT> + 0.5]
+    o150 endif
+    #<retract> = #<_ini[TOOL_SETTER]RETRACT>
+
+    G53 G0 X#<sx> Y#<sy>
+    G53 G0 Z#<zstart>
+    ; The probe must read open before touching (pilink.input-05 is motion.digital-in-01).
+    ; LinuxCNC only sees the probe during the probe move itself, so it can't check this.
+    M66 P1 L0
+    o180 if [#5399 GT 0]
+        (MSG, The probe reads closed above the pad: clear any chips or wires off the bit and the pad)
+        o181 do
+            M66 P1 L4 Q60
+        o181 while [#5399 LT 0]
+    o180 endif
+    G91
+    G38.2 Z[#<zlow> - #<zstart>] F#<_ini[TOOL_SETTER]FAST_FEED>
+    G0 Z#<retract>
+    ; The probe must read open before touching (pilink.input-05 is motion.digital-in-01).
+    ; LinuxCNC only sees the probe during the probe move itself, so it can't check this.
+    M66 P1 L0
+    o190 if [#5399 GT 0]
+        (MSG, The probe reads closed after backing off: clear any chips or wires off the bit and the pad)
+        o191 do
+            M66 P1 L4 Q60
+        o191 while [#5399 LT 0]
+    o190 endif
+    G38.2 Z[0 - #<retract> - 0.5] F#<_ini[TOOL_SETTER]SLOW_FEED>
+    G90
+
+    ; Length = where it touched - where the pin touched + PIN_LENGTH
+    G10 L11 P#<tool> Z[#<zpin> - #<_ini[TOOL_SETTER]PIN_LENGTH> - #5383]
+
+    G53 G0 Z#<_ini[TOOL_CHANGE]Z>
+    G43
+    (DEBUG, Tool %d#<tool> measured: length %.3f#5403 mm)
+o110 endif
+
+; Put back the program's units, distance mode and feed
+o160 if [#<metric> EQ 0]
+    G20
+o160 endif
+o170 if [#<absolute> EQ 0]
+    G91
+o170 endif
+F#<feed>
+
+o<bantam_m6> endsub
+M2

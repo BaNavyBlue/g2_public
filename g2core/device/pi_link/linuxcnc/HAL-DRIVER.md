@@ -16,7 +16,14 @@ Status:
   finished. In MDI (`M3`, then the door): the spindle stopped with no fault or error, Resume
   did nothing (no program to resume), and turning the spindle off and on restarted it. Also
   passes `test/run.sh` and the firmware simulation.
-- **Not done:** probing through LinuxCNC; a Z lift during the door hold.
+- **Probing** on in5: `G38.2` stopped on contact with the touch-off pad on the 4th-axis plate
+  (2026-11-20, 1/4" pin at Z -99.242).
+- **Tool changes** (manual, with the new tool measured; below): on the machine 2026-11-20 with
+  the 1/4" pin. The first `T99 M6` measured 24.992 (pin by hand: 25.000), then stopped with
+  "Probe tripped during non-probe move" as Z lifted off the pad: the contact flickers on the way
+  up. Fixed by gating the probe to probe moves (below). Rerun: `T99 M6` 24.9995, `T9 M6` 24.9993,
+  Z back at the top, G43 on, no probe error. A real bit and a two-tool job are still to do.
+- **Not done:** a Z lift during the door hold.
 
 ## Files
 
@@ -25,7 +32,9 @@ Status:
 | `pilink.c` | Realtime HAL component, plain C, built with `halcompile` |
 | `bantam-pilink.ini` | Machine config: 20 mm/s on X/Y, 10 mm/s on Z, 20 deg/s on A |
 | `bantam-pilink.hal` | Wiring: joints, home switches, probe, E-stop chain, spindle, door hold |
-| `tool.tbl` | One tool: the 1/4" probe |
+| `tool.tbl` | T1-T20 and T99 (the 1/4" probe pin); M6 writes each tool's length here |
+| `subroutines/bantam_m6.ngc` | M6: park, ask for the tool, measure it on the touch-off spot |
+| `subroutines/on_abort.ngc` | After an abort: back to G90 (the M6 probe moves use G91) |
 | `test/run.sh` | Host test of the door hold: `pilink.c` against stub HAL headers and a model of the board, over a pseudo-terminal |
 
 ## Install and start (on the Pi)
@@ -33,6 +42,7 @@ Status:
 ```
 cd ~/linuxcnc/configs/bantam-pilink
 sudo halcompile --install pilink.c          # once, and again after any change to pilink.c
+                                            # (copy subroutines/ along with the INI and HAL)
 linuxcnc ~/linuxcnc/configs/bantam-pilink/bantam-pilink.ini
 ```
 
@@ -127,6 +137,41 @@ the Pi's by over 200 ms (+0.2% drift), the board has rebooted and its counts res
 `position-lost` latches, `estop-ok` stays false and ENABLE is refused until LinuxCNC is
 restarted and re-homed.
 
+## Tool changes
+
+M6 is remapped to `subroutines/bantam_m6.ngc` (`[RS274NGC]REMAP`); `hal_manualtoolchange` shows
+the prompt. For `T2 M6`:
+
+1. Spindle off, Z to the top, park at `[TOOL_CHANGE]` (X 92, Y 0: the table all the way back,
+   so the 4th axis isn't between you and the spindle).
+2. The built-in M6 pops up "Insert tool 2". Change the bit, click Continue.
+3. If the door is open: "Close the door to measure the new tool", and it waits
+   (`pilink.door-open` on `motion.digital-in-00`, `M66 P0`).
+4. Over the touch-off spot (`[TOOL_SETTER]`, SPOT 1 = the pad on the 4th-axis plate), rapid
+   down to 30 mm above where the pin touched, search down at 100 mm/min to 10 mm below it, back
+   off 1 mm, touch again at 10 mm/min. Before each touch it checks the probe reads open; if not:
+   "The probe reads closed ...", and it waits.
+5. `G10 L11` writes the length into the tool table, Z goes back to the top, G43 goes on, and
+   the program's units, distance mode and feed are put back. "Tool 2 measured: length ... mm".
+
+Lengths are relative to the 1/4" pin: length = where it touched - `Z_PIN` + `PIN_LENGTH`. Set
+work Z with any measured tool (for example `T1 M6`, then Touch Off) and it holds for every tool
+measured afterwards on the same spot. Every M6 asks and measures, even for the tool already in
+the spindle. `T0 M6` unloads without measuring.
+
+Limits: a tool may stick out at most 30 mm more than the pin did (`ABOVE_PIN`: the rapid stops
+there), and at most about 10 mm less (`BELOW_PIN`, and Z's soft limit at -110 is 10.8 mm under
+the pad). A probe miss is an error ("move finished without making contact") and stops the
+program with G49 on. Leave G59.3 alone: `G10 L11` measures in its coordinates.
+
+**The probe only counts during probe moves.** in5 is the tool against the fixture mount, so it
+also closes when the tool cuts conductive stock, and it flickers as a tool lifts off after
+probing. Wired straight to `motion.probe-input`, either aborts with "Probe tripped during
+non-probe move" (or "... during a jog"). The HAL file passes in5 to motion only while
+`motion.motion-type` is 5 (probing). That costs LinuxCNC's "probe already tripped" check: a G38
+that starts in contact trips at once, wherever it is. The M6 routine checks the raw input
+(`motion.digital-in-01`) itself; G38 moves of your own don't get that check.
+
 ## Pins and parameters
 
 Per motor `N` = 0..3 (motor 1..4):
@@ -188,7 +233,7 @@ didn't change in any run.
 
 ## Still to test (with someone at the machine)
 
-- Probing on in5.
+- A tool change with a real bit, and a job with two tools.
 - Following error and `p-gain` at higher speeds.
 - One false `position-lost` was seen in an early build, before the 500 ms gap rule. It didn't
   happen again in later runs.
