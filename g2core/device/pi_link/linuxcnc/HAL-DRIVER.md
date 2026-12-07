@@ -23,6 +23,9 @@ Status:
   "Probe tripped during non-probe move" as Z lifted off the pad: the contact flickers on the way
   up. Fixed by gating the probe to probe moves (below). Rerun: `T99 M6` 24.9995, `T9 M6` 24.9993,
   Z back at the top, G43 on, no probe error. A real bit and a two-tool job are still to do.
+- **Touch-down prompt** (step 3 below, 2026-11-25): dry runs in `rs274` with scripted answers
+  pass (steps, the soft-limit clamp, the next change starting at the last spot, NAV 0 ignoring
+  the arrows, G93/G95 and feed put back); not yet run in AXIS or on the machine.
 - **Not done:** a Z lift during the door hold.
 
 ## Files
@@ -34,7 +37,8 @@ Status:
 | `bantam-pilink.hal` | Wiring: joints, home switches, probe, E-stop chain, spindle, door hold |
 | `tool.tbl` | T1-T20 and T99 (the 1/4" probe pin); M6 writes each tool's length here |
 | `subroutines/bantam_m6.ngc` | M6: park, ask for the tool, measure it on the touch-off spot |
-| `subroutines/on_abort.ngc` | After an abort: back to G90 (the M6 probe moves use G91) |
+| `subroutines/on_abort.ngc` | After an abort: back to G90 (the M6 probe moves use G91), close the touch-down prompt |
+| `bantam-pilink.axisrc` | AXIS additions: fast A jog keys, the tool touch-down window |
 | `test/run.sh` | Host test of the door hold: `pilink.c` against stub HAL headers and a model of the board, over a pseudo-terminal |
 
 ## Install and start (on the Pi)
@@ -145,14 +149,24 @@ the prompt. For `T2 M6`:
 1. Spindle off, Z to the top, park at `[TOOL_CHANGE]` (X 92, Y 0: the table all the way back,
    so the 4th axis isn't between you and the spindle).
 2. The built-in M6 pops up "Insert tool 2". Change the bit, click Continue.
-3. If the door is open: "Close the door to measure the new tool", and it waits
+3. Z still at the top, it moves over the touch-down spot (`[TOOL_SETTER]` X, Y: the pad on the
+   4th-axis plate) and opens the "Tool touch-down" window (`bantam-pilink.axisrc`). Check the
+   spot is clear and click Measure here (or Enter); Esc stops the program. With `NAV = 1` (for
+   the flat fixtures) the window's arrows and the arrow keys first move the tool, 1 mm a step
+   or 10 mm with Shift, at 600 mm/min, kept 0.5 mm inside the soft limits; the next tool change
+   of the session starts where this one measured. AXIS's own jogs are off while a program runs,
+   so the routine makes these moves itself (`G53 G1`, one step at a time): the window turns
+   `motion.digital-out-00` on (`M64 P0`) and answers on `motion.analog-in-00` (`M66 E0`), the sum of
+   1 X+, 2 X-, 4 Y+, 8 Y-, 16 bigger steps, 32 measure. The pad uses `NAV = 0`: off the pad the
+   tool would touch a different surface and read a wrong length.
+4. If the door is open: "Close the door to measure the new tool", and it waits
    (`pilink.door-open` on `motion.digital-in-00`, `M66 P0`).
-4. Over the touch-off spot (`[TOOL_SETTER]`, SPOT 1 = the pad on the 4th-axis plate), rapid
-   down to 30 mm above where the pin touched, search down at 100 mm/min to 10 mm below it, back
-   off 1 mm, touch again at 10 mm/min. Before each touch it checks the probe reads open; if not:
-   "The probe reads closed ...", and it waits.
-5. `G10 L11` writes the length into the tool table, Z goes back to the top, G43 goes on, and
-   the program's units, distance mode and feed are put back. "Tool 2 measured: length ... mm".
+5. It rapids down to 30 mm above where the pin touched, searches down at 100 mm/min to 10 mm
+   below it, backs off 1 mm and touches again at 10 mm/min. Before each touch it checks the
+   probe reads open; if not: "The probe reads closed ...", and it waits.
+6. `G10 L11` writes the length into the tool table, Z goes back to the top, G43 goes on, and
+   the program's units, feed mode (G93/G95), feed and distance mode are put back.
+   "Tool 2 measured: length ... mm".
 
 Lengths are relative to the 1/4" pin: length = where it touched - `Z_PIN` + `PIN_LENGTH`. Set
 work Z with any measured tool (for example `T1 M6`, then Touch Off) and it holds for every tool

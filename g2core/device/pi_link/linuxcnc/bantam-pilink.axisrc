@@ -9,3 +9,123 @@ root_window.bind("<KeyPress-braceright>", lambda e: jog_on_map(3, get_max_jog_sp
 root_window.bind("<KeyRelease-braceleft>", lambda e: jog_off_map(3))
 root_window.bind("<KeyRelease-braceright>", lambda e: jog_off_map(3))
 print("bantam-pilink.axisrc: Shift+[ and Shift+] jog A at full speed", file=sys.stderr)
+
+# Tool touch-down prompt for subroutines/bantam_m6.ngc. Before it lowers a new tool onto the
+# touch-down spot, the M6 routine turns motion.digital-out-00 on (M64 P0) and reads its answer
+# from motion.analog-in-00 (M66 E0): the sum of 1 X+, 2 X-, 4 Y+, 8 Y-, 16 bigger steps,
+# 32 measure. AXIS's own jogs are off while a program runs, so with [TOOL_SETTER]NAV = 1 this
+# window's arrows and the arrow keys set those bits instead and the routine moves in steps.
+# The arrow keys are added to AXIS's bindings ("+"); AXIS's own jog ignores them while running.
+import hal as _bt_hal
+
+class _BantamTouchPrompt:
+    POLL_MS    = 100
+    RELEASE_MS = 60     # X11 key repeat sends release+press pairs: act on a release that stays
+    KEYS = (("Right", 1), ("Left", 2), ("Up", 4), ("Down", 8))
+
+    def __init__(self):
+        self.nav     = (inifile.find("TOOL_SETTER", "NAV") or "0").strip() == "1"
+        self.win     = None
+        self.active  = False
+        self.held    = 0
+        self.fast    = False
+        self.measure = False
+        self.pending = {}
+        self.bind_keys(root_window, "+")
+        root_window.after(self.POLL_MS, self.poll)
+
+    def bind_keys(self, w, add):
+        for key, bit in self.KEYS:
+            w.bind("<KeyPress-%s>" % key, lambda e, b=bit: self.press(b, False), add)
+            w.bind("<Shift-KeyPress-%s>" % key, lambda e, b=bit: self.press(b, True), add)
+            w.bind("<KeyRelease-%s>" % key, lambda e, b=bit: self.release(b), add)
+
+    def send(self):
+        code = 0
+        if self.active:
+            code = (self.held if self.nav else 0) + (16 if self.fast else 0) + (32 if self.measure else 0)
+        try:
+            _bt_hal.set_p("motion.analog-in-00", "%d" % code)
+        except Exception as ex:
+            print("bantam-pilink.axisrc: can't set motion.analog-in-00: %s" % ex, file=sys.stderr)
+
+    def press(self, bit, fast):
+        if not self.active or not self.nav:
+            return
+        if bit in self.pending:
+            root_window.after_cancel(self.pending.pop(bit))
+        self.held |= bit
+        self.fast = fast
+        self.send()
+
+    def release(self, bit):
+        if not self.active:
+            return
+        if bit in self.pending:
+            root_window.after_cancel(self.pending.pop(bit))
+        self.pending[bit] = root_window.after(self.RELEASE_MS, lambda: self.release_now(bit))
+
+    def release_now(self, bit):
+        self.pending.pop(bit, None)
+        self.held &= ~bit
+        if not self.held:
+            self.fast = False
+        self.send()
+
+    def do_measure(self, *event):
+        if not self.active:
+            return
+        self.held = 0
+        self.measure = True
+        self.send()
+
+    def poll(self):
+        try:
+            on = bool(_bt_hal.get_value("motion.digital-out-00"))
+        except Exception:
+            on = False
+        if on != self.active:
+            self.active = on
+            self.held, self.fast, self.measure = 0, False, False
+            for after_id in self.pending.values():
+                root_window.after_cancel(after_id)
+            self.pending.clear()
+            self.send()
+            self.open() if on else self.close()
+        root_window.after(self.POLL_MS, self.poll)
+
+    def open(self):
+        w = self.win = Tkinter.Toplevel(root_window)
+        w.title("Tool touch-down")
+        w.transient(root_window)
+        w.resizable(False, False)
+        w.protocol("WM_DELETE_WINDOW", lambda: None)     # Measure here, or Esc to stop
+        if self.nav:
+            text = ("Move the tool over a clear spot on the plate: the arrows below or the arrow "
+                    "keys, Shift for %s mm steps. Then Measure here.\n\nMeasure every tool of a job "
+                    "on the same bare plate." % (inifile.find("TOOL_SETTER", "NAV_STEP_FAST") or "10"))
+        else:
+            text = "The tool will touch down on the 4th-axis pad. Check the pad is clear, then Measure here."
+        Tkinter.Label(w, text=text + "\n\nEsc stops the program.", wraplength=340,
+                      justify="left").grid(row=0, column=0, columnspan=3, padx=12, pady=10)
+        if self.nav:
+            for label, bit, row, col in (("Y+  ↑", 4, 1, 1), ("←  X-", 2, 2, 0),
+                                         ("X+  →", 1, 2, 2), ("Y-  ↓", 8, 3, 1)):
+                b = Tkinter.Button(w, text=label, width=7)
+                b.grid(row=row, column=col, pady=2)
+                b.bind("<ButtonPress-1>", lambda e, bit=bit: self.press(bit, bool(e.state & 1)))
+                b.bind("<ButtonRelease-1>", lambda e, bit=bit: self.release(bit))
+        Tkinter.Button(w, text="Measure here", command=self.do_measure).grid(
+            row=4, column=0, columnspan=3, pady=12)
+        self.bind_keys(w, "")
+        w.bind("<Return>", self.do_measure)
+        w.bind("<Escape>", lambda e: commands.task_stop())
+        w.focus_set()
+
+    def close(self):
+        if self.win is not None:
+            self.win.destroy()
+            self.win = None
+
+_bantam_touch_prompt = _BantamTouchPrompt()
+print("bantam-pilink.axisrc: tool touch-down prompt (NAV %d)" % _bantam_touch_prompt.nav, file=sys.stderr)

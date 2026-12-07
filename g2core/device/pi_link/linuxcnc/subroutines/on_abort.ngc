@@ -1,7 +1,8 @@
 ; [RS274NGC]ON_ABORT_COMMAND: runs after any abort (Esc, an error). bantam_m6.ngc probes in G91
-; and an abort can leave it there: back to G90. An aborted tool change also leaves G49 on, as the
-; new tool wasn't measured: run T M6 again.
+; and an abort can leave it there: back to G90. M65 P0 closes its touch-down prompt. An aborted
+; tool change also leaves G49 on, as the new tool wasn't measured: run T M6 again.
 o<on_abort> sub
 G90
+M65 P0
 o<on_abort> endsub
 M2
